@@ -3,6 +3,7 @@ import datetime
 import html
 import json
 import os
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -58,6 +59,19 @@ def format_uptime(birthday_str: str) -> str:
     return f"{years} {y_unit}, {months} {m_unit}, {days} {d_unit}"
 
 
+def rest_get(url: str, token: str | None = None) -> tuple[int, object]:
+    headers = {
+        "User-Agent": "github-profile-readme-generator",
+        "Accept": "application/vnd.github+json",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        body = resp.read().decode("utf-8")
+        return resp.status, json.loads(body) if body else None
+
+
 def graphql_query(token: str, query: str, variables: dict) -> dict:
     req = urllib.request.Request(
         "https://api.github.com/graphql",
@@ -76,31 +90,68 @@ def graphql_query(token: str, query: str, variables: dict) -> dict:
         return payload["data"]
 
 
+def fetch_loc_via_rest(repo_names: list[str], username: str, token: str | None) -> tuple[int, int]:
+    loc_add = 0
+    loc_del = 0
+    uname_low = username.lower()
+    # Limit to 25 repos when unauthenticated to stay under 60 req/hr public rate limit
+    targets = repo_names if token else repo_names[:25]
+
+    pending: list[str] = []
+
+    def process_contributors(contributors: object) -> None:
+        nonlocal loc_add, loc_del
+        if isinstance(contributors, list):
+            for entry in contributors:
+                author = (entry.get("author") or {}).get("login", "")
+                if author.lower() == uname_low:
+                    for week in entry.get("weeks", []):
+                        loc_add += week.get("a", 0)
+                        loc_del += week.get("d", 0)
+
+    # Pass 1: collect immediate 200s and trigger GitHub's async stats cache for 202s
+    for full_name in targets:
+        url = f"https://api.github.com/repos/{full_name}/stats/contributors"
+        try:
+            status, contributors = rest_get(url, token)
+            if status == 202:
+                pending.append(full_name)
+            else:
+                process_contributors(contributors)
+        except urllib.error.HTTPError as e:
+            if e.code in (403, 429):
+                return loc_add, loc_del
+        except urllib.error.URLError:
+            pass
+
+    # Pass 2: retry repos that returned 202 after giving GitHub time to compute cache
+    if pending:
+        time.sleep(3.5)
+        for full_name in pending:
+            url = f"https://api.github.com/repos/{full_name}/stats/contributors"
+            try:
+                status, contributors = rest_get(url, token)
+                if status == 200:
+                    process_contributors(contributors)
+            except urllib.error.HTTPError as e:
+                if e.code in (403, 429):
+                    break
+            except urllib.error.URLError:
+                pass
+
+    return loc_add, loc_del
+
+
 def fetch_github_stats_graphql(username: str, token: str) -> dict:
     user_query = """
     query($login: String!) {
       user(login: $login) {
-        id
         followers { totalCount }
-        repositories(first: 100, ownerAffiliations: OWNER, isFork: false) {
+        repositories(first: 100, ownerAffiliations: OWNER, isFork: false, orderBy: {field: PUSHED_AT, direction: DESC}) {
           totalCount
           nodes {
             nameWithOwner
             stargazers { totalCount }
-            defaultBranchRef {
-              target {
-                ... on Commit {
-                  history(first: 100) {
-                    totalCount
-                    nodes {
-                      author { user { login } }
-                      additions
-                      deletions
-                    }
-                  }
-                }
-              }
-            }
           }
         }
         repositoriesContributedTo(first: 1, contributionTypes: [COMMIT, ISSUE, PULL_REQUEST, REPOSITORY]) {
@@ -119,18 +170,9 @@ def fetch_github_stats_graphql(username: str, token: str) -> dict:
     contributed_total = user["repositoriesContributedTo"]["totalCount"]
     followers_total = user["followers"]["totalCount"]
 
-    stars_total = 0
-    loc_add = 0
-    loc_del = 0
-    for repo in user["repositories"]["nodes"]:
-        stars_total += repo["stargazers"]["totalCount"]
-        branch = repo.get("defaultBranchRef")
-        if branch and branch.get("target") and branch["target"].get("history"):
-            for commit in branch["target"]["history"]["nodes"]:
-                author = (commit.get("author") or {}).get("user") or {}
-                if (author.get("login") or "").lower() == username.lower():
-                    loc_add += commit.get("additions", 0)
-                    loc_del += commit.get("deletions", 0)
+    repo_nodes = user["repositories"]["nodes"]
+    stars_total = sum(r["stargazers"]["totalCount"] for r in repo_nodes)
+    repo_names = [r["nameWithOwner"] for r in repo_nodes]
 
     # Sum commits across all contribution years
     commits_total = 0
@@ -158,10 +200,11 @@ def fetch_github_stats_graphql(username: str, token: str) -> dict:
         cc = ydata["user"]["contributionsCollection"]
         commits_total += cc["totalCommitContributions"] + cc["restrictedContributionsCount"]
 
+    loc_add, loc_del = fetch_loc_via_rest(repo_names, username, token)
     loc_net = max(0, loc_add - loc_del)
     return {
         "repos": f"{repos_total:,}",
-        "contributed": f"{contributed_total:,}",
+        "contributed": f"{max(contributed_total, repos_total):,}",
         "stars": f"{stars_total:,}",
         "commits": f"{commits_total:,}",
         "followers": f"{followers_total:,}",
@@ -171,25 +214,41 @@ def fetch_github_stats_graphql(username: str, token: str) -> dict:
     }
 
 
-def fetch_github_stats_public(username: str, fallback: dict) -> dict:
-    headers = {"User-Agent": "github-profile-readme-generator"}
-    req = urllib.request.Request(f"https://api.github.com/users/{username}", headers=headers)
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        user = json.loads(resp.read().decode("utf-8"))
-
-    req_repos = urllib.request.Request(
-        f"https://api.github.com/users/{username}/repos?per_page=100&type=owner",
-        headers=headers,
+def fetch_github_stats_rest(username: str, token: str | None = None) -> dict:
+    _, user = rest_get(f"https://api.github.com/users/{username}", token)
+    _, repos = rest_get(
+        f"https://api.github.com/users/{username}/repos?per_page=100&sort=pushed&type=owner",
+        token,
     )
-    with urllib.request.urlopen(req_repos, timeout=15) as resp:
-        repos = json.loads(resp.read().decode("utf-8"))
+    own_repos = [r for r in repos if not r.get("fork")]
+    stars = sum(r.get("stargazers_count", 0) for r in own_repos)
+    repo_names = [r["full_name"] for r in own_repos]
 
-    stars = sum(r.get("stargazers_count", 0) for r in repos if not r.get("fork"))
-    updated = dict(fallback)
-    updated["repos"] = f"{user.get('public_repos', 0):,}"
-    updated["followers"] = f"{user.get('followers', 0):,}"
-    updated["stars"] = f"{stars:,}"
-    return updated
+    # Total commits via GitHub Search API
+    commits_total = 0
+    try:
+        _, search = rest_get(
+            f"https://api.github.com/search/commits?q=author:{username}",
+            token,
+        )
+        commits_total = search.get("total_count", 0)
+    except (urllib.error.URLError, KeyError):
+        pass
+
+    loc_add, loc_del = fetch_loc_via_rest(repo_names, username, token)
+    loc_net = max(0, loc_add - loc_del)
+    repos_count = user.get("public_repos", len(own_repos))
+
+    return {
+        "repos": f"{repos_count:,}",
+        "contributed": f"{repos_count:,}",
+        "stars": f"{stars:,}",
+        "commits": f"{commits_total:,}",
+        "followers": f"{user.get('followers', 0):,}",
+        "loc_total": f"{loc_net:,}",
+        "loc_add": f"{loc_add:,}",
+        "loc_del": f"{loc_del:,}",
+    }
 
 
 def make_kv_tspan(key: str, value: str, width: int = LINE_WIDTH) -> str:
@@ -295,7 +354,6 @@ def build_svg(config: dict, ascii_lines: list[str], theme_name: str) -> str:
     total_rows = max(len(ascii_lines), len(right_lines))
     svg_height = int(y_start + total_rows * y_step + 14)
 
-    # Vertically center the right column if it has fewer rows than the ASCII portrait
     right_y_offset = max(0.0, (len(ascii_lines) - len(right_lines)) * y_step / 2.0)
 
     ascii_svg_lines = []
@@ -344,18 +402,26 @@ def main() -> None:
     ascii_lines = (BASE_DIR / "ascii_portrait.txt").read_text(encoding="utf-8").splitlines()
 
     username = os.environ.get("USER_NAME") or config.get("username", "")
-    token = os.environ.get("ACCESS_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    access_token = os.environ.get("ACCESS_TOKEN") or ""
+    github_token = os.environ.get("GITHUB_TOKEN") or ""
 
     if username:
-        try:
-            if token:
-                config["github_stats"] = fetch_github_stats_graphql(username, token)
-                print(f"Fetched live GitHub GraphQL stats for {username}")
-            else:
-                config["github_stats"] = fetch_github_stats_public(username, config["github_stats"])
-                print(f"Fetched public GitHub stats for {username}")
-        except (urllib.error.URLError, RuntimeError, KeyError) as exc:
-            print(f"Warning: Could not fetch live GitHub stats ({exc}); using config.json values.")
+        fetched = False
+        if access_token:
+            try:
+                config["github_stats"] = fetch_github_stats_graphql(username, access_token)
+                print(f"Fetched full GitHub GraphQL stats for {username}: {config['github_stats']}")
+                fetched = True
+            except (urllib.error.URLError, RuntimeError, KeyError) as exc:
+                print(f"GraphQL with ACCESS_TOKEN failed ({exc}), falling back to REST API...")
+
+        if not fetched:
+            try:
+                token = access_token or github_token or None
+                config["github_stats"] = fetch_github_stats_rest(username, token)
+                print(f"Fetched GitHub REST stats for {username}: {config['github_stats']}")
+            except (urllib.error.URLError, RuntimeError, KeyError) as exc:
+                print(f"Warning: Could not fetch live GitHub stats ({exc}); using config.json values.")
 
     for theme in ("dark", "light"):
         svg = build_svg(config, ascii_lines, theme)
