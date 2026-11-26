@@ -1,0 +1,33 @@
+{
+  "username": "Mahdimaju",
+  "header": "mahdi@Mahdimaju",
+  "birthday": "2005-07-12",
+  "system": [
+    { "key": "OS", "value": "Windows 11, Android" },
+    { "key": "Uptime", "value": "auto" },
+    { "key": "Host", "value": "Universitas Sari Mulia" },
+    { "key": "Kernel", "value": "Teknologi Informasi / Sahabat Antigravity" },
+    { "key": "IDE", "value": "Antigravity, VSCode, Android Studio, Godot" }
+  ],
+  "languages": [
+    { "key": "Languages.Stack", "value": "Next.js, Laravel, TypeScript" },
+    { "key": "Languages.Real", "value": "Indonesian, English" }
+  ],
+  "hobbies": [
+    { "key": "Hobbies", "value": "Main MOLE, Ngodeng Kalau Gabut" }
+  ],
+  "contact": [
+    { "key": "GitHub", "value": "Mahdimaju" },
+    { "key": "Profile", "value": "github.com/Mahdimaju" }
+  ],
+  "github_stats": {
+    "repos": "0",
+    "contributed": "0",
+    "stars": "0",
+    "commits": "0",
+    "followers": "0",
+    "loc_total": "0",
+    "loc_add": "0",
+    "loc_del": "0"
+  }
+}
